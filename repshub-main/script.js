@@ -1049,8 +1049,18 @@ function extractBaseUrlFromAgentLink(agentLink) {
         return url;
     }
 
-    // KakoBuy: https://www.kakobuy.com/item/details?url=https%3A%2F%2Fweidian.com%2Fitem.html%3FitemID%3D7616832901&affcode=gonza
+    // KakoBuy (current format): https://item3.kakobuy.com/1688/product/1044808574287
     if (url.includes('kakobuy.com')) {
+        const kakobuyMatch = url.match(/item\d*\.kakobuy\.com\/([^\/?#]+)\/product\/(\d+)/i);
+        if (kakobuyMatch) {
+            const platform = kakobuyMatch[1].toLowerCase();
+            const productId = kakobuyMatch[2];
+            if (platform === 'weidian') return `https://weidian.com/item.html?itemID=${productId}`;
+            if (platform === '1688') return `https://detail.1688.com/offer/${productId}.html`;
+            if (platform === 'taobao') return `https://item.taobao.com/item.htm?id=${productId}`;
+        }
+
+        // KakoBuy (retired gateway, kept for old stored links): kakobuy.com/item/details?url=https%3A%2F%2Fweidian.com%2Fitem.html%3FitemID%3D7616832901&affcode=gonza
         const urlMatch = url.match(/url=([^&]+)/);
         if (urlMatch && urlMatch[1]) {
             try {
@@ -2527,13 +2537,42 @@ function handleProductImageError(imgElement) {
 // Change AFFILIATE_CODE here to update ALL outbound links globally.
 // ====================================================================
 const AFFILIATE_CODE = 'gonza';
-const KAKOBUY_GATEWAY = 'https://www.kakobuy.com/item/details';
+// Kakobuy retired the old `kakobuy.com/item/details?url=...` gateway.
+// New format: https://item3.kakobuy.com/{platform}/product/{productId}?affcode=gonza
+const KAKOBUY_ITEM_HOST = 'https://item3.kakobuy.com';
 const FOREIGN_AFFILIATE_PARAMS = [
     'affcode', 'aff_code', 'aff', 'ref', 'referral',
     'inviteCode', 'invite_code', 'invitation_code',
     'promotionCode', 'promotion_code', 'promo',
     'partner', 'channel', 'from', 'utm_source'
 ];
+
+// ====================================================================
+// buildKakobuyLink — builds a current-format Kakobuy product link
+// (https://item3.kakobuy.com/{platform}/product/{productId}?affcode=gonza)
+// from a base Weidian/1688/Taobao product URL. Returns '' if the base
+// URL isn't a recognized platform link.
+// ====================================================================
+function buildKakobuyLink(baseUrl) {
+    if (!baseUrl || typeof baseUrl !== 'string') return '';
+
+    const weidianMatch = baseUrl.match(/weidian\.com\/item\.html\?itemID=(\d+)/i);
+    if (weidianMatch) {
+        return `${KAKOBUY_ITEM_HOST}/weidian/product/${weidianMatch[1]}?affcode=${AFFILIATE_CODE}`;
+    }
+
+    const ali1688Match = baseUrl.match(/1688\.com\/offer\/(\d+)/i);
+    if (ali1688Match) {
+        return `${KAKOBUY_ITEM_HOST}/1688/product/${ali1688Match[1]}?affcode=${AFFILIATE_CODE}`;
+    }
+
+    const taobaoMatch = baseUrl.match(/taobao\.com\/item\.htm\?id=(\d+)/i);
+    if (taobaoMatch) {
+        return `${KAKOBUY_ITEM_HOST}/taobao/product/${taobaoMatch[1]}?affcode=${AFFILIATE_CODE}`;
+    }
+
+    return '';
+}
 
 // ====================================================================
 // cleanDirectLink — ESCENARIO A: Limpieza de links directos y de agentes
@@ -2548,17 +2587,29 @@ function cleanDirectLink(url) {
 
     let baseProductUrl = null;
 
-    // 1. Kakobuy links: extract the url= parameter
-    if (trimmed.includes('kakobuy.com') && (trimmed.includes('details') || trimmed.includes('url='))) {
-        const urlParamMatch = trimmed.match(/[?&]url=([^&]+)/);
-        if (urlParamMatch && urlParamMatch[1]) {
-            try {
-                let decoded = decodeURIComponent(urlParamMatch[1]);
-                if (decoded.includes('%')) {
-                    try { decoded = decodeURIComponent(decoded); } catch (_) {}
-                }
-                baseProductUrl = decoded;
-            } catch (_) {}
+    // 1. Kakobuy links: current format item{N}.kakobuy.com/{platform}/product/{id},
+    // or the retired /item/details?url=... gateway (kept for old stored links).
+    if (trimmed.includes('kakobuy.com')) {
+        const newFormatMatch = trimmed.match(/item\d*\.kakobuy\.com\/([^\/?#]+)\/product\/(\d+)/i);
+        if (newFormatMatch) {
+            const platform = newFormatMatch[1].toLowerCase();
+            const productId = newFormatMatch[2];
+            if (platform === 'weidian') baseProductUrl = `https://weidian.com/item.html?itemID=${productId}`;
+            else if (platform === '1688') baseProductUrl = `https://detail.1688.com/offer/${productId}.html`;
+            else if (platform === 'taobao') baseProductUrl = `https://item.taobao.com/item.htm?id=${productId}`;
+        }
+
+        if (!baseProductUrl && (trimmed.includes('details') || trimmed.includes('url='))) {
+            const urlParamMatch = trimmed.match(/[?&]url=([^&]+)/);
+            if (urlParamMatch && urlParamMatch[1]) {
+                try {
+                    let decoded = decodeURIComponent(urlParamMatch[1]);
+                    if (decoded.includes('%')) {
+                        try { decoded = decodeURIComponent(decoded); } catch (_) {}
+                    }
+                    baseProductUrl = decoded;
+                } catch (_) {}
+            }
         }
     }
 
@@ -2630,7 +2681,7 @@ async function resolveShortLink(shortUrl) {
     }
 
     // Strategy 2: If ikako.vip, it's Kakobuy's shortener. Try to extract product ID.
-    // ikako.vip links typically redirect to kakobuy.com/item/details?url=...
+    // ikako.vip links typically redirect to item{N}.kakobuy.com/{platform}/product/{id}
     // Since we can't resolve CORS, return the short URL as-is (the click interceptor will handle it)
     return trimmed;
 }
@@ -3016,9 +3067,8 @@ async function convertToAgentLink(baseUrl, agent) {
         case 'KakoBuy':
         case 'Kakobuy':
         case 'kakobuy':
-            // https://www.kakobuy.com/item/details?url=https%3A%2F%2Fweidian.com%2Fitem.html%3FitemID%3D7616832901&affcode=gonza
-            const encodedUrl = encodeURIComponent(url);
-            return `https://www.kakobuy.com/item/details?url=${encodedUrl}&affcode=gonza`;
+            // https://item3.kakobuy.com/1688/product/1044808574287?affcode=gonza
+            return buildKakobuyLink(url) || url;
 
         case 'CssBuy':
         case 'CSSBuy':
@@ -3097,8 +3147,7 @@ function transformLink(inputUrl) {
         ? cleanBase : '';
     if (!finalBase) return '';
 
-    const encodedBase = encodeURIComponent(finalBase);
-    return `${KAKOBUY_GATEWAY}?url=${encodedBase}&affcode=${AFFILIATE_CODE}`;
+    return buildKakobuyLink(finalBase);
 }
 
 // Expose globally
@@ -3137,7 +3186,7 @@ document.addEventListener('click', function affiliateGuard(e) {
             if (resolvedUrl && resolvedUrl !== currentHref &&
                 (resolvedUrl.includes('weidian.com') || resolvedUrl.includes('1688.com') || resolvedUrl.includes('taobao.com'))) {
                 // Successfully resolved — build Kakobuy link with gonza
-                finalUrl = `${KAKOBUY_GATEWAY}?url=${encodeURIComponent(resolvedUrl)}&affcode=${AFFILIATE_CODE}`;
+                finalUrl = buildKakobuyLink(resolvedUrl) || currentHref;
             } else {
                 // Couldn't resolve — open the shortener directly (still safer than moonreps)
                 finalUrl = currentHref;
